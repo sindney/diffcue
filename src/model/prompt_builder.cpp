@@ -37,14 +37,16 @@ std::string build_prompt(const CueStore& store) {
     // Group cues by file, sort each group by line ascending.
     std::map<std::string, std::vector<const Cue*>> by_file;
     for (const auto& c : store.cues()) {
-        by_file[c.file.generic_string()].push_back(&c);
+        by_file[c.file.generic_u8string()].push_back(&c);
     }
     for (auto& [_, vec] : by_file) {
         std::sort(vec.begin(), vec.end(),
                   [](const Cue* a, const Cue* b) { return a->line < b->line; });
     }
 
-    std::string out;
+    std::string out = store.commit_id().empty()
+        ? "Review source: Local uncommitted changes\n"
+        : "Review source: Git history commit " + store.commit_id() + "\n";
     for (const auto& [file, vec] : by_file) {
         for (const Cue* c : vec) {
             out += "- ";

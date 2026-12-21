@@ -67,7 +67,7 @@ MenubarActions render_menubar(model::Prefs& prefs) {
             } else {
                 for (int i = 0; i < static_cast<int>(prefs.recent_folders.size()); ++i) {
                     const auto& p = prefs.recent_folders[i];
-                    if (ImGui::MenuItem(p.generic_string().c_str())) {
+                    if (ImGui::MenuItem(p.generic_u8string().c_str())) {
                         actions.open_recent_index = i;
                     }
                 }

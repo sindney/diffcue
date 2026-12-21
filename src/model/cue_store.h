@@ -1,7 +1,8 @@
 // model/cue_store.h — in-memory cues + atomic JSON sidecar (task 6.4, D5).
 //
 // Cues are short per-line comments attached during review. They persist to
-// `<folder>/.diffcue/cues.json` so they survive close/reopen. The store
+// `<folder>/.diffcue/cues.json` for local changes or a per-commit sidecar
+// under `<folder>/.diffcue/history/` for historical reviews. The store
 // detects stale cues (whose target line disappeared after an external edit)
 // and flags them.
 #pragma once
@@ -31,9 +32,8 @@ struct Cue {
 
 class CueStore {
 public:
-    // Load cues from `<folder>/.diffcue/cues.json` if it exists. On schema
-    // mismatch (version > 1), refuses to load and starts empty.
-    explicit CueStore(std::filesystem::path folder);
+    // Load local cues, or a separate sidecar for the supplied Git commit ID.
+    explicit CueStore(std::filesystem::path folder, std::string commit_id = {});
 
     const std::vector<Cue>& cues() const { return cues_; }
     std::vector<Cue>& cues() { return cues_; }
@@ -56,9 +56,11 @@ public:
     void clear();
 
     const std::filesystem::path& folder() const { return folder_; }
+    const std::string& commit_id() const { return commit_id_; }
 
 private:
     std::filesystem::path folder_;
+    std::string commit_id_;
     std::filesystem::path sidecar_path_;
     std::vector<Cue> cues_;
 

@@ -28,6 +28,8 @@ add_library(imgui_static STATIC
 target_include_directories(imgui_static PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/imgui
     ${CMAKE_CURRENT_SOURCE_DIR}/imgui/backends)
+# Preserve supplementary-plane glyphs in ImGui and its consumers.
+target_compile_definitions(imgui_static PUBLIC IMGUI_USE_WCHAR32)
 # Note: do NOT define IMGUI_DISABLE_OBSOLETE_FUNCTIONS — theme.txt uses the
 # old ImGuiCol_TabActive / ImGuiCol_NavHighlight aliases, which are only
 # available when obsolete functions are enabled (the default).

@@ -22,7 +22,7 @@ namespace {
 
 // Map a file extension to a TextEditor language for syntax highlighting.
 const TextEditor::Language* language_for_ext(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
+    std::string ext = path.extension().u8string();
     // lowercase
     for (auto& c : ext) c = static_cast<char>(std::tolower(c));
     if (ext == ".cpp" || ext == ".cxx" || ext == ".cc" || ext == ".h" || ext == ".hpp" || ext == ".hxx" || ext == ".c")
@@ -189,6 +189,10 @@ void DiffViewerPanel::scroll_to_line(int line) {
 bool DiffViewerPanel::ignore_eol() const { return impl_->ignore_eol; }
 
 void DiffViewerPanel::clear() {
+    impl_->binary = false;
+    impl_->truncated = false;
+    impl_->cue_input_open = false;
+    impl_->deferred_scroll_line = -1;
     impl_->current_path.clear();
     impl_->raw_old_text.clear();
     impl_->raw_new_text.clear();
@@ -349,7 +353,7 @@ DiffViewerActions DiffViewerPanel::render(const model::CueStore& cues) {
             const char* title = (impl_->cue_editing_index >= 0) ? "Edit cue" : "Add cue";
             ImGui::Text("%s", title);
             ImGui::SameLine();
-            ImGui::TextDisabled("(file: %s)", impl_->current_path.generic_string().c_str());
+            ImGui::TextDisabled("(file: %s)", impl_->current_path.generic_u8string().c_str());
 
             ImGui::PushItemWidth(80);
             ImGui::InputText("Line##cue_line", impl_->cue_line_buf, sizeof(impl_->cue_line_buf),

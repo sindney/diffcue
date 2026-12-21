@@ -8,10 +8,10 @@
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include "git/git_status.h"
+#include "git/git_adapter.h"
 #include "model/cue_store.h"
 #include "model/diff_model.h"
 #include "model/file_tree.h"
@@ -42,7 +42,7 @@ public:
     // --- Test-only accessors (async refresh invariants) ---
     // Expose just enough to verify coalescing, folder-switch guard, and
     // atomic apply without exposing internal threading state.
-    int test_refresh_count() const { return refresh_count_.load(std::memory_order_relaxed); }
+    int test_refresh_count() const { return refresh_count_.load(std::memory_order_acquire); }
     bool test_result_pending() const { return result_ready_.load(std::memory_order_acquire); }
     void test_request_refresh() { refresh_git_status(); }
     void test_pump_result() {
@@ -54,6 +54,8 @@ public:
     const std::vector<HunkRef>& test_hunks() const { return all_hunks_; }
     const std::filesystem::path& test_folder() const { return folder_; }
     void test_set_folder(const std::filesystem::path& f) { folder_ = f; }
+    void test_switch_review(std::optional<git::Commit> commit) { switch_review(std::move(commit)); }
+    model::FileDiff test_build_file_diff(const std::filesystem::path& p) { return build_file_diff(p); }
     std::optional<model::CueStore>& test_cues() { return cues_; }
 
 private:
@@ -61,6 +63,12 @@ private:
     // and on focus-regain, task 9.6). Now async: enqueues a refresh request
     // to the background worker and returns immediately.
     void refresh_git_status();
+    void switch_review(std::optional<git::Commit> commit);
+    void reset_review();
+    void show_prompt();
+    void open_history();
+    void load_history_page();
+    void render_history();
 
     // Open a folder by its already-canonical path. Consolidates the shared
     // body for all folder-open entrances (CLI init, menubar picker,
@@ -74,15 +82,9 @@ private:
     // Build a FileDiff for `relpath` by reading old/new blobs (task 6.3).
     model::FileDiff build_file_diff(const std::filesystem::path& relpath);
 
-    // Collect all hunks across all modified files in file-browser order
-    // (task 8.8). Each entry is (relpath, hunk_index).
-    void collect_all_hunks();
-    // DFS walker that matches the file browser's display order (dirs-first,
-    // alphabetical) so Next/Prev steps through files in the same order the
-    // user sees in the tree.
+    // Walk in file-browser order so Next/Prev matches the tree.
     static void collect_hunks_recursive(const model::FileTreeNode& node,
                                         std::vector<HunkRef>& out);
-    void jump_hunk(int delta);
 
     // Prev/Next: scroll to the next changed line within the current file,
     // or switch to the next file if at the end of changes.
@@ -92,20 +94,24 @@ private:
     void apply_prefs();
 
     // --- Async refresh (background worker) ---
-    // The entire result of one refresh, produced on the worker and applied
-    // to the live app state in a single step on the UI thread. `folder`
-    // lets the apply step discard a stale result after a folder switch.
+    // Immutable input snapshot; the worker never reads live UI state.
+    struct RefreshRequest {
+        std::filesystem::path folder;
+        std::optional<git::Commit> commit;
+        std::vector<model::Cue> local_cues;
+        std::shared_ptr<std::atomic<bool>> cancel;
+    };
     struct RefreshResult {
         std::filesystem::path folder;
+        std::shared_ptr<std::atomic<bool>> cancel;
+        bool failed = false;
         std::vector<git::GitEntry> entries;
         std::unique_ptr<model::FileTreeNode> file_tree;
         std::vector<HunkRef> hunks;
-        // Key: "<file generic string>" -> (side, stale). Applied to live cues
-        // by (file, side) lookup so cue add/remove mid-refresh is safe.
-        std::unordered_map<std::string, std::pair<model::Side, bool>> cue_stale;
+        std::vector<model::Cue> cue_stale;
     };
     void worker_loop();
-    RefreshResult compute_refresh();
+    static RefreshResult compute_refresh(RefreshRequest request);
     void request_refresh();
     bool try_take_result(RefreshResult& out);
     void apply_refresh_result(RefreshResult&& r);
@@ -128,6 +134,11 @@ private:
     bool git_missing_ = false;
     bool not_git_repo_ = false;
     bool about_open_ = false;
+    std::optional<git::Commit> commit_;
+    bool history_open_ = false;
+    bool history_more_ = false;
+    std::vector<git::Commit> history_;
+    bool review_load_failed_ = false;
     // Cmd+P command palette visibility (toggled by bare Cmd+P / Ctrl+P).
     bool palette_open_ = false;
     // Set when the user picks a recent-folder entry whose path no longer
@@ -151,27 +162,21 @@ private:
     model::DiffMode last_applied_mode_ = model::DiffMode::SideBySide;
 
     // --- Async refresh worker state ---
-    // Single-slot handoff: request_pending_ + worker_cv_ for requests,
-    // result_ready_ + result_mutex_ for results. Single in-flight invariant
-    // is enforced by the worker waiting on prior result consumption.
+    // The latest queued request replaces any pending one. A single result
+    // slot applies backpressure until the UI consumes it.
     std::thread worker_;
     std::mutex worker_mutex_;
     std::condition_variable worker_cv_;
-    std::atomic<bool> request_pending_{false};
+    std::optional<RefreshRequest> pending_request_;
+    bool worker_active_ = false;  // guarded by worker_mutex_
     std::atomic<bool> shutdown_{false};
     std::mutex result_mutex_;
     std::condition_variable result_cv_;  // wakes worker when prior result consumed
     std::optional<RefreshResult> result_;
     std::atomic<bool> result_ready_{false};
     std::atomic<bool> refresh_in_flight_{false};
-    // Set to true if the worker thread failed to start; refresh falls back
-    // to synchronous execution on the UI thread.
-    bool worker_failed_ = false;
-    // Per-refresh cancellation token. Each open_folder() creates a NEW token
-    // (so the old in-flight refresh sees its captured token flip to true and
-    // aborts its git subprocess), and compute_refresh() captures the current
-    // token at the start of each run. On shutdown, the destructor sets the
-    // current token to true so the in-flight subprocess is killed before join.
+    // A new token invalidates queued or in-flight results from the previous
+    // folder/review source and cancels their Git subprocesses.
     std::shared_ptr<std::atomic<bool>> cancel_token_;
     // Counts completed compute_refresh() runs. Used by tests to observe
     // coalescing/in-flight invariants without exposing internal state.

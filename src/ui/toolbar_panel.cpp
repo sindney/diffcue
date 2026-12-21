@@ -36,6 +36,9 @@ ToolbarActions render_toolbar(const model::CueStore& cues,
                           "Also happens automatically when you Alt-Tab back to diffcue.");
     }
     ImGui::SameLine();
+    if (ImGui::Button("Git History")) actions.open_history = true;
+    ImGui::SetItemTooltip("Choose local uncommitted changes or a Git commit.");
+    ImGui::SameLine();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
 
@@ -90,7 +93,7 @@ ToolbarActions render_toolbar(const model::CueStore& cues,
     ImGui::SameLine();
     if (ImGui::Button("Copy Prompt")) actions.copy_prompt = true;
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Build a prompt from all cues and copy to clipboard.\nShortcut: Ctrl+Shift+P");
+        ImGui::SetTooltip("Preview a prompt for this review.\nShortcut: Ctrl+Shift+P");
     }
 
     return actions;

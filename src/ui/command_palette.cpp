@@ -53,6 +53,7 @@ void build_command_list(std::vector<Entry>& out,
     out.push_back({"Previous Change",     PaletteCommand::PrevChange,         -1});
     out.push_back({"Open Folder...",      PaletteCommand::OpenFolder,         -1});
     out.push_back({"Refresh",             PaletteCommand::Refresh,            -1});
+    out.push_back({"Git History",         PaletteCommand::GitHistory,         -1});
     out.push_back({"Clear Cues",          PaletteCommand::ClearCues,          -1});
     out.push_back({"Copy Prompt",         PaletteCommand::CopyPrompt,         -1});
     out.push_back({"List Cues",           PaletteCommand::ListCues,           -1});
@@ -66,7 +67,7 @@ void build_command_list(std::vector<Entry>& out,
     // Per-recent-folder entries.
     for (int i = 0; i < static_cast<int>(prefs.recent_folders.size()); ++i) {
         Entry e;
-        e.display = "Open Recent: " + prefs.recent_folders[i].generic_string();
+        e.display = "Open Recent: " + prefs.recent_folders[i].generic_u8string();
         e.cmd = PaletteCommand::OpenRecent;
         e.payload = i;
         out.push_back(std::move(e));
@@ -76,11 +77,8 @@ void build_command_list(std::vector<Entry>& out,
     const auto& cs = cues.cues();
     for (int i = 0; i < static_cast<int>(cs.size()); ++i) {
         Entry e;
-        char buf[512];
-        std::snprintf(buf, sizeof(buf), "Jump to Cue: %s:%d - %s",
-                      cs[i].file.generic_string().c_str(), cs[i].line,
-                      cs[i].text.c_str());
-        e.display = buf;
+        e.display = "Jump to Cue: " + cs[i].file.generic_u8string() + ":" +
+                    std::to_string(cs[i].line) + " - " + cs[i].text;
         e.cmd = PaletteCommand::JumpToCue;
         e.payload = i;
         out.push_back(std::move(e));

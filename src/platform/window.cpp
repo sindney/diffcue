@@ -13,6 +13,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #  define WIN32_LEAN_AND_MEAN
@@ -35,6 +36,38 @@ namespace {
 
 void glfw_error_callback(int code, const char* desc) {
     std::fprintf(stderr, "GLFW error %d: %s\n", code, desc ? desc : "(null)");
+}
+
+void merge_cjk_fonts(ImFontAtlas& atlas) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+#ifdef _WIN32
+    wchar_t windows_dir[MAX_PATH];
+    const auto length = GetWindowsDirectoryW(windows_dir, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const auto fonts = fs::path(windows_dir) / "Fonts";
+        candidates = {fonts / "msyh.ttc", fonts / "simsun.ttc", fonts / "simsunb.ttf",
+                      fonts / "SimsunExtG.ttf"};
+    }
+#elif defined(__APPLE__)
+    candidates = {"/System/Library/Fonts/PingFang.ttc",
+                  "/System/Library/Fonts/Supplemental/Songti.ttc"};
+#else
+    candidates = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                  "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                  "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                  "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"};
+#endif
+    // ImGui lazily rasterizes the glyphs actually shown. Keep the existing
+    // monospace Latin font and use installed CJK fonts only for missing glyphs.
+    ImFontConfig fallback;
+    fallback.MergeMode = true;
+    fallback.OversampleH = 1;
+    for (const auto& path : candidates) {
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec)) continue;
+        atlas.AddFontFromFileTTF(path.u8string().c_str(), 0, &fallback);
+    }
 }
 
 }  // namespace
@@ -125,7 +158,9 @@ Window::Window(int width, int height, const std::string& title) {
     io.DisplayFramebufferScale = ImVec2(dpi_scale_, dpi_scale_);
     ImGui::GetStyle().FontScaleMain = dpi_scale_;
     ImGui::GetStyle().ScaleAllSizes(dpi_scale_);
+    io.Fonts->AddFontDefault();
 #endif
+    merge_cjk_fonts(*io.Fonts);
     ImGui::StyleColorsDark();
 
     // 6. Backend init.

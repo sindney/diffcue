@@ -3,10 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
-#include <cstring>
-#include <cstdlib>
 #include <iostream>
 #include <set>
 #include <vector>
@@ -41,6 +38,34 @@ std::optional<std::filesystem::path> g_dropped_folder;
 // Static focus flag: set by the GLFW focus callback when the window regains
 // focus, processed next frame to re-scan git status.
 std::atomic<bool> g_window_focused{false};
+
+constexpr char kHistoryDialog[] = "Git History###history_modal";
+
+// Place the status after Copy Prompt, aligned with the toolbar's right edge.
+// If there isn't room, wrap it below the buttons instead of overlapping them.
+void render_review_source(const std::optional<git::Commit>& commit) {
+    const std::string label = commit ? "Reviewing commit " + commit->id.substr(0, 12)
+                                     : "Reviewing local uncommitted changes";
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float right = pos.x + ImGui::GetContentRegionAvail().x;
+    const float label_x = right - ImGui::CalcTextSize(label.c_str()).x;
+    if (label_x >= ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x) {
+        ImGui::SameLine();
+        pos = ImGui::GetCursorScreenPos();
+    }
+    pos.x = std::max(pos.x, label_x);
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", label.c_str());
+    if (commit && ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride) && ImGui::BeginTooltip()) {
+        ImGui::TextUnformatted(commit->id.c_str());
+        ImGui::TextDisabled("%s  %s", commit->date.c_str(), commit->author.c_str());
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40.0f);
+        ImGui::TextUnformatted(commit->subject.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
 
 // Center a modal popup on the viewport with a fixed default size.
 // Call this right before BeginPopupModal. Uses ImGuiCond_Appearing so the
@@ -93,7 +118,7 @@ void seed_default_dock_layout(ImGuiID dockspace_id) {
 void glfw_drop_callback(GLFWwindow* /*win*/, int path_count, const char* paths[]) {
     if (path_count <= 0 || !paths || !paths[0]) return;
     std::error_code ec;
-    auto p = std::filesystem::path(paths[0]);
+    auto p = std::filesystem::u8path(paths[0]);
     if (std::filesystem::is_directory(p, ec)) {
         g_dropped_folder = std::move(p);
     }
@@ -126,20 +151,12 @@ App::App(std::filesystem::path folder)
         return;
     }
 
-    // Start the background refresh worker BEFORE open_folder() so the
-    // first refresh request (issued at the end of open_folder) is served
-    // async. The worker waits on worker_cv_ until request_pending_ is set,
-    // so it won't read folder_/cues_ until open_folder has set them. If
-    // the thread fails to spawn (rare: OS out of resources), fall back to
-    // synchronous refresh — correctness is preserved, only the async UX
-    // is lost.
-    cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+    // Start the worker before opening the folder so the initial scan is async.
     try {
         worker_ = std::thread([this] { worker_loop(); });
     } catch (const std::system_error& e) {
         std::cerr << "diffcue: could not start refresh worker ("
                   << e.what() << "); falling back to sync refresh\n";
-        worker_failed_ = true;
     }
 
     // The CLI folder is already canonical (see cli/args.cpp). Delegate the
@@ -154,7 +171,12 @@ App::~App() {
     // Without the cancel, the destructor would block waiting for a slow
     // `git status` to finish — pointless when the user is closing the app.
     if (cancel_token_) cancel_token_->store(true, std::memory_order_relaxed);
-    shutdown_.store(true, std::memory_order_release);
+    {
+        // Both condition variables test shutdown_. Hold their mutexes while
+        // changing it so neither waiter can miss the notification.
+        std::scoped_lock lock(worker_mutex_, result_mutex_);
+        shutdown_.store(true, std::memory_order_relaxed);
+    }
     worker_cv_.notify_all();
     result_cv_.notify_one();  // unblock worker if waiting on result consumption
     if (worker_.joinable()) {
@@ -163,120 +185,85 @@ App::~App() {
     platform::file_dialog::quit();
 }
 
-// Run on the worker thread. Produces the entire result of one refresh:
-// entries, file tree, hunks, and per-cue stale flags. Does NOT touch the
-// live App members consumed by the UI thread (entries_/file_tree_/cues_) —
-// the UI thread applies the result in apply_refresh_result().
-App::RefreshResult App::compute_refresh() {
+// Build the visible file tree and navigation list from one review snapshot.
+App::RefreshResult App::compute_refresh(RefreshRequest request) {
     RefreshResult r;
-    r.folder = folder_;
-    // Capture the current cancel token. If open_folder() creates a new token
-    // (for a folder switch), the old token flips to true and list_changes
-    // kills the git subprocess. The new refresh (next loop iteration) will
-    // capture the new token and proceed normally.
-    auto cancel = cancel_token_;
-    const std::atomic<bool>* cancel_ptr = cancel ? cancel.get() : nullptr;
-    r.entries = git::list_changes(folder_, cancel_ptr);
-    // If cancelled, return early with whatever we have (likely empty).
-    // The stale-folder guard in apply_refresh_result() will discard it.
-    if (cancel_ptr && cancel_ptr->load(std::memory_order_relaxed)) {
-        return r;
+    r.folder = std::move(request.folder);
+    r.cancel = std::move(request.cancel);
+    if (request.commit) {
+        auto entries = git::list_commit_changes(r.folder, *request.commit, r.cancel.get());
+        if (!entries) {
+            r.failed = true;
+            return r;
+        }
+        r.entries = std::move(*entries);
+    } else {
+        r.entries = git::list_changes(r.folder, r.cancel.get());
     }
+    if (r.cancel->load(std::memory_order_relaxed)) return r;
     r.file_tree = model::build_file_tree(r.entries);
+    collect_hunks_recursive(*r.file_tree, r.hunks);
 
-    // Build hunk list locally from the new file tree (matches the order
-    // collect_all_hunks would produce on the UI thread).
-    if (r.file_tree) {
-        collect_hunks_recursive(*r.file_tree, r.hunks);
-    }
-
-    // Snapshot the current cue list (file + side + line only) so the worker
-    // doesn't read cues_ while the UI thread might mutate it. The snapshot
-    // is small (file, side, line — no text/created pointers).
-    struct CueSnap { std::filesystem::path file; model::Side side; int line; };
-    std::vector<CueSnap> snap;
-    if (cues_) {
-        snap.reserve(cues_->cues().size());
-        for (const auto& c : cues_->cues()) {
-            snap.push_back({c.file, c.side, c.line});
-        }
-    }
-
-    // Evaluate staleness against the snapshot. Look up each cued file in the
-    // new entries to decide whether to read its line count.
-    for (const auto& c : snap) {
+    // Historical blobs don't change. Only local cues can become stale.
+    for (auto& cue : request.local_cues) {
+        if (r.cancel->load(std::memory_order_relaxed)) break;
         auto it = std::find_if(r.entries.begin(), r.entries.end(),
-            [&](const git::GitEntry& e) { return e.relpath == c.file; });
-        bool stale = true;
+            [&](const git::GitEntry& e) { return e.relpath == cue.file; });
+        cue.stale = true;
         if (it != r.entries.end()) {
-            std::string text = git::read_blob_new(folder_, c.file);
-            int lines = 0;
-            for (char ch : text) if (ch == '\n') ++lines;
+            std::string text = git::read_blob_new(r.folder, cue.file);
+            int lines = static_cast<int>(std::count(text.begin(), text.end(), '\n'));
             if (!text.empty() && text.back() != '\n') ++lines;
-            stale = (lines == 0 || c.line < 1 || c.line > lines);
+            cue.stale = (cue.line < 1 || cue.line > lines);
         }
-        r.cue_stale[c.file.generic_string()] = {c.side, stale};
     }
-
+    r.cue_stale = std::move(request.local_cues);
     return r;
 }
 
 void App::worker_loop() {
     while (true) {
-        // Wait for a request (or shutdown).
-        {
-            std::unique_lock<std::mutex> lk(worker_mutex_);
-            worker_cv_.wait(lk, [this] {
-                return shutdown_.load(std::memory_order_relaxed) ||
-                       request_pending_.load(std::memory_order_relaxed);
-            });
-        }
-        if (shutdown_.load(std::memory_order_relaxed)) return;
-
-        // Single-slot backpressure: don't produce a new result until the
-        // prior one has been consumed by the UI thread.
+        // Consume the last result before starting another run, so a burst of
+        // requests during a run coalesces into one follow-up.
         {
             std::unique_lock<std::mutex> lk(result_mutex_);
             result_cv_.wait(lk, [this] {
-                return !result_ready_.load(std::memory_order_relaxed) ||
-                       shutdown_.load(std::memory_order_relaxed);
+                return !result_ready_.load(std::memory_order_relaxed) || shutdown_;
             });
         }
-        if (shutdown_.load(std::memory_order_relaxed)) return;
-
-        // Clear the request now — we're about to serve it. Any request that
-        // arrived during the waits above is reflected in this run (folder_
-        // is read inside compute_refresh). A request arriving DURING
-        // compute_refresh sets request_pending_ again and triggers one
-        // follow-up loop — that's the coalescing.
-        request_pending_.store(false, std::memory_order_relaxed);
-
-        refresh_in_flight_.store(true, std::memory_order_relaxed);
-        RefreshResult r = compute_refresh();
-        refresh_in_flight_.store(false, std::memory_order_relaxed);
-        refresh_count_.fetch_add(1, std::memory_order_relaxed);
-
-        if (shutdown_.load(std::memory_order_relaxed)) return;
-
+        RefreshRequest request;
         {
-            std::lock_guard<std::mutex> lk(result_mutex_);
+            std::unique_lock<std::mutex> lk(worker_mutex_);
+            worker_cv_.wait(lk, [this] { return pending_request_.has_value() || shutdown_; });
+            if (shutdown_) return;
+            request = std::move(*pending_request_);
+            pending_request_.reset();
+            worker_active_ = true;
+        }
+
+        RefreshResult r = compute_refresh(std::move(request));
+        {
+            std::scoped_lock lock(worker_mutex_, result_mutex_);
+            worker_active_ = false;
             result_ = std::move(r);
             result_ready_.store(true, std::memory_order_release);
+            refresh_count_.fetch_add(1, std::memory_order_release);
         }
-        result_cv_.notify_one();
     }
 }
 
 void App::request_refresh() {
-    if (worker_failed_ || !worker_.joinable()) {
-        // Worker isn't running — run sync on the UI thread (fallback).
-        RefreshResult r = compute_refresh();
-        apply_refresh_result(std::move(r));
+    RefreshRequest request{folder_, commit_, {}, cancel_token_};
+    if (!commit_ && cues_) request.local_cues = cues_->cues();
+    refresh_in_flight_.store(true, std::memory_order_relaxed);
+    if (!worker_.joinable()) {
+        apply_refresh_result(compute_refresh(std::move(request)));
+        refresh_in_flight_.store(false, std::memory_order_relaxed);
         return;
     }
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        request_pending_.store(true, std::memory_order_relaxed);
+        pending_request_ = std::move(request);
     }
     worker_cv_.notify_one();
 }
@@ -298,64 +285,78 @@ bool App::try_take_result(RefreshResult& out) {
 }
 
 void App::apply_refresh_result(RefreshResult&& r) {
-    // Stale-folder guard: if the user switched folders while this refresh
-    // was in flight, discard the result so it can't overwrite the new
-    // folder's state.
-    if (r.folder != folder_) {
-        return;
+    // The token changes on every folder/review switch, including a switch
+    // back to the same commit while an earlier request is still finishing.
+    if (r.folder != folder_ || r.cancel != cancel_token_) return;
+    {
+        std::lock_guard<std::mutex> lk(worker_mutex_);
+        refresh_in_flight_.store(pending_request_.has_value() || worker_active_,
+                                 std::memory_order_relaxed);
     }
+    review_load_failed_ = r.failed;
+    if (r.failed) return;
     git::clear_blob_cache();
     entries_ = std::move(r.entries);
     file_tree_ = std::move(r.file_tree);
     all_hunks_ = std::move(r.hunks);
-    // Apply per-cue stale flags by (file, side) lookup so cue add/remove
-    // that happened on the UI thread during the refresh is safe — an
-    // unmapped cue simply keeps its current stale flag.
+    current_hunk_ = -1;
+    for (int i = 0; i < static_cast<int>(all_hunks_.size()); ++i) {
+        if (all_hunks_[i].path == current_open_path_) {
+            current_hunk_ = i;
+            break;
+        }
+    }
     if (cues_) {
-        for (auto& c : cues_->cues()) {
-            auto it = r.cue_stale.find(c.file.generic_string());
-            if (it != r.cue_stale.end() && it->second.first == c.side) {
-                c.stale = it->second.second;
-            }
+        for (auto& cue : cues_->cues()) {
+            auto it = std::find_if(r.cue_stale.begin(), r.cue_stale.end(), [&](const model::Cue& old) {
+                return old.file == cue.file && old.line == cue.line && old.side == cue.side;
+            });
+            if (it != r.cue_stale.end()) cue.stale = it->stale;
         }
     }
 }
 
 void App::refresh_git_status() {
-    // Async: enqueue a refresh request to the background worker. The worker
-    // produces a RefreshResult off-thread; the UI thread pumps and applies it
-    // once per frame in App::run(). Coalescing means overlapping requests
-    // collapse to one running + one pending refresh.
     request_refresh();
 }
 
-void App::open_folder(const std::filesystem::path& canonical) {
-    // Cancel any in-flight git refresh for the previous folder. The worker's
-    // compute_refresh() captured the OLD cancel_token_; setting it to true
-    // makes list_changes kill its git subprocess and return early. We then
-    // create a NEW token so the upcoming refresh for this folder runs
-    // uninterrupted.
+void App::reset_review() {
     if (cancel_token_) cancel_token_->store(true, std::memory_order_relaxed);
     cancel_token_ = std::make_shared<std::atomic<bool>>(false);
-
-    folder_ = canonical;
-    window_.set_title("diffcue - " + folder_.generic_string());
-    prefs_ = model::load_prefs();
-    cues_.emplace(folder_);
+    cues_.emplace(folder_, commit_ ? commit_->id : std::string{});
     git::clear_blob_cache();
-    // Drop any unconsumed result from a prior folder so a late result from
-    // the previous folder can't overwrite this new folder's state.
-    {
-        std::lock_guard<std::mutex> lk(result_mutex_);
-        result_.reset();
-        result_ready_.store(false, std::memory_order_release);
-    }
-    result_cv_.notify_one();
-    refresh_git_status();
+    entries_.clear();
+    file_tree_.reset();
+    all_hunks_.clear();
+    current_hunk_ = -1;
+    current_change_idx_ = 0;
     current_open_path_.clear();
     current_diff_.reset();
     diff_viewer_.clear();
+    cue_list_open_ = false;
+    palette_open_ = false;
+    prompt_open_ = false;
+    prompt_toast_ms_ = 0.0f;
+    review_load_failed_ = false;
+    if (!not_git_repo_) refresh_git_status();
+}
+
+void App::switch_review(std::optional<git::Commit> commit) {
+    if ((!commit && !commit_) || (commit && commit_ && commit->id == commit_->id)) return;
+    commit_ = std::move(commit);
+    reset_review();
+}
+
+void App::open_folder(const std::filesystem::path& canonical) {
+    folder_ = canonical;
+    window_.set_title("diffcue - " + folder_.generic_u8string());
+    prefs_ = model::load_prefs();
     not_git_repo_ = !git::is_repo(folder_);
+    commit_.reset();
+    history_open_ = false;
+    history_.clear();
+    history_more_ = false;
+    reset_review();
     apply_prefs();
 
     // Record this folder in recent_folders: dedupe by canonical path
@@ -368,6 +369,87 @@ void App::open_folder(const std::filesystem::path& canonical) {
     model::save_prefs(prefs_);
 }
 
+void App::show_prompt() {
+    prompt_panel_.set_text(model::build_prompt(*cues_));
+    prompt_open_ = true;
+}
+
+void App::open_history() {
+    if (not_git_repo_ || history_open_) return;
+    history_open_ = true;
+    history_.clear();
+    load_history_page();
+    ImGui::OpenPopup(kHistoryDialog);
+}
+
+void App::load_history_page() {
+    constexpr size_t page_size = 100;
+    // Pin pagination to the first result so a new HEAD doesn't shift pages.
+    auto page = git::list_history(folder_, history_.empty() ? "HEAD" : history_.front().id,
+                                  history_.size(), page_size + 1);
+    history_more_ = page.size() > page_size;
+    if (history_more_) page.pop_back();
+    for (auto& commit : page) history_.push_back(std::move(commit));
+}
+
+void App::render_history() {
+    if (!history_open_) {
+        // Folder switches can invalidate an open history dialog.
+        if (ImGui::BeginPopupModal(kHistoryDialog)) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        return;
+    }
+
+    // Fixed, centered modal over the whole app. Fit smaller viewports without
+    // making the dialog dockable, draggable, or user-resizable.
+    const auto* vp = ImGui::GetMainViewport();
+    const float scale = ImGui::GetFontSize() / 13.0f;
+    ImGui::SetNextWindowSize(ImVec2(std::min(1000.0f * scale, vp->WorkSize.x * 0.96f),
+                                    std::min(640.0f * scale, vp->WorkSize.y * 0.96f)));
+    ImGui::SetNextWindowPos(vp->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    // BeginPopupModal supplies the modal, no-collapse and no-docking flags.
+    constexpr auto flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                           ImGuiWindowFlags_NoSavedSettings;
+    if (!ImGui::BeginPopupModal(kHistoryDialog, &history_open_, flags)) return;
+
+    // -1 represents the local working tree, nonnegative values index history_.
+    std::optional<int> selection;
+    if (ImGui::Selectable("Local uncommitted changes", !commit_)) selection = -1;
+    ImGui::Separator();
+    ImGui::TextDisabled("Commits reachable from HEAD (compared with their first parent)");
+    if (history_.empty()) ImGui::TextDisabled("No commits available.");
+    if (ImGui::BeginChild("commits", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()))) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(history_.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const auto& row = history_[i];
+                const std::string label = row.id.substr(0, 10) + "  " + row.date + "  " +
+                                          row.author + "  " + row.subject + "###" + row.id;
+                if (ImGui::Selectable(label.c_str(), commit_ && commit_->id == row.id)) selection = i;
+                ImGui::SetItemTooltip("%s\n%s", row.id.c_str(), row.subject.c_str());
+            }
+        }
+    }
+    ImGui::EndChild();
+    const bool close_clicked = ImGui::Button("Close");
+    if (history_more_) {
+        ImGui::SameLine();
+        if (ImGui::Button("Load older commits")) load_history_page();
+    }
+    if (selection) {
+        if (*selection < 0) switch_review(std::nullopt);
+        else switch_review(history_[*selection]);
+    }
+    if (selection || close_clicked || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        history_open_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 model::FileDiff App::build_file_diff(const std::filesystem::path& relpath) {
     model::FileDiff fd;
     fd.path = relpath;
@@ -375,7 +457,7 @@ model::FileDiff App::build_file_diff(const std::filesystem::path& relpath) {
     // Fast path: known binary extension → skip blob reading entirely.
     // read_blob_old spawns a `git show HEAD:<path>` subprocess and both
     // readers load the full file into memory — pointless for binaries.
-    if (model::is_binary_extension(relpath.extension().string())) {
+    if (model::is_binary_extension(relpath.extension().u8string())) {
         fd.binary = true;
         fd.old_meta.encoding = model::Encoding::Binary;
         fd.new_meta.encoding = model::Encoding::Binary;
@@ -384,16 +466,18 @@ model::FileDiff App::build_file_diff(const std::filesystem::path& relpath) {
 
     auto it = std::find_if(entries_.begin(), entries_.end(),
         [&](const git::GitEntry& e) { return e.relpath == relpath; });
-    const bool is_new = (it != entries_.end() &&
-                         (it->status == git::FileStatus::Untracked ||
-                          it->status == git::FileStatus::Added));
-
-    if (is_new) {
-        fd.old_text.clear();  // no HEAD version → pure addition
-    } else {
-        fd.old_text = git::read_blob_old(folder_, relpath);
+    const auto status = it == entries_.end() ? git::FileStatus::Clean : it->status;
+    const auto& old_path = it != entries_.end() && it->renamed_from ? *it->renamed_from : relpath;
+    if (status != git::FileStatus::Added && status != git::FileStatus::Untracked) {
+        fd.old_text = commit_ ? git::read_commit_blob(folder_, commit_->first_parent, old_path)
+                             : git::read_blob_old(folder_, old_path);
     }
-    fd.new_text = git::read_blob_new(folder_, relpath);
+    if (commit_) {
+        if (status != git::FileStatus::Deleted)
+            fd.new_text = git::read_commit_blob(folder_, commit_->id, relpath);
+    } else {
+        fd.new_text = git::read_blob_new(folder_, relpath);
+    }
     fd.old_meta = model::detect_meta(fd.old_text);
     fd.new_meta = model::detect_meta(fd.new_text);
     fd.binary = (fd.old_meta.encoding == model::Encoding::Binary ||
@@ -410,6 +494,7 @@ void App::open_file(const std::filesystem::path& relpath) {
     diff_viewer_.set_diff(*current_diff_, prefs_.diff_mode);
     current_change_idx_ = 0;
 
+    current_hunk_ = -1;
     // Update the next/prev position to match the clicked file,
     // so Next/Prev continues from this point in the file chain.
     for (int i = 0; i < static_cast<int>(all_hunks_.size()); ++i) {
@@ -435,25 +520,10 @@ void App::collect_hunks_recursive(const model::FileTreeNode& node,
         // Skip files with known binary extensions (.dll/.lib/.a/.so/.png/...)
         // so Next/Prev only lands on text files. Extension-based only — no
         // blob reading here (read_blob_old spawns a git subprocess per file).
-        if (model::is_binary_extension(node.relpath.extension().string()))
+        if (model::is_binary_extension(node.relpath.extension().u8string()))
             return;
         out.push_back({node.relpath, 0});
     }
-}
-
-void App::collect_all_hunks() {
-    all_hunks_.clear();
-    if (file_tree_) {
-        collect_hunks_recursive(*file_tree_, all_hunks_);
-    }
-}
-
-void App::jump_hunk(int delta) {
-    if (all_hunks_.empty()) return;
-    if (current_hunk_ < 0) current_hunk_ = 0;
-    current_hunk_ = (current_hunk_ + delta + static_cast<int>(all_hunks_.size()))
-                    % static_cast<int>(all_hunks_.size());
-    open_file(all_hunks_[current_hunk_].path);
 }
 
 // Helper: compute changed line sections using dtl (proper diff, not naive
@@ -636,12 +706,10 @@ int App::run() {
         // does not fall through to the bare-P branch. The palette toggle is
         // owned here (the palette does not handle Cmd+P itself — avoids a
         // double-toggle).
-        {
+        if (!history_open_) {
             ImGuiIO& io = ImGui::GetIO();
             if (ImGui::IsKeyPressed(ImGuiKey_P, false) && io.KeyCtrl && io.KeyShift) {
-                std::string prompt = model::build_prompt(*cues_);
-                prompt_panel_.set_text(prompt);
-                prompt_open_ = true;
+                show_prompt();
             } else if (ImGui::IsKeyPressed(ImGuiKey_P, false) && io.KeyCtrl && !io.KeyShift) {
                 palette_open_ = !palette_open_;
             }
@@ -649,7 +717,7 @@ int App::run() {
 
         // --- Command palette render (top of frame, before menubar/toolbar) ---
         ui::PaletteActions paction;
-        if (palette_open_) {
+        if (palette_open_ && !history_open_) {
             ui::render_command_palette(paction, palette_open_, prefs_, *cues_);
         }
 
@@ -660,7 +728,7 @@ int App::run() {
         }
         center_modal(ImVec2(520, 220));
         if (ImGui::BeginPopupModal("Not a Git Repository", nullptr, ImGuiWindowFlags_NoCollapse)) {
-            ImGui::Text("'%s' is not a git repository.", folder_.generic_string().c_str());
+            ImGui::Text("'%s' is not a git repository.", folder_.generic_u8string().c_str());
             ImGui::Text("diffcue requires a git working tree to show changes.");
             ImGui::Separator();
             if (ImGui::Button("OK (Enter/Esc)") || ImGui::IsKeyPressed(ImGuiKey_Enter, false)
@@ -693,7 +761,7 @@ int App::run() {
 
         // --- Re-scan on window focus regain (files may have changed) ---
         if (g_window_focused.exchange(false, std::memory_order_relaxed)) {
-            if (!not_git_repo_) {
+            if (!not_git_repo_ && !commit_) {
                 refresh_git_status();
             }
         }
@@ -724,7 +792,7 @@ int App::run() {
 
         // --- Keyboard shortcuts (the menu items show Ctrl+O / Ctrl+Q / Ctrl+F
         // as hint labels, but ImGui doesn't wire them — we handle them here) ---
-        if (ImGui::IsKeyPressed(ImGuiKey_O, false) && ImGui::GetIO().KeyCtrl) {
+        if (!history_open_ && ImGui::IsKeyPressed(ImGuiKey_O, false) && ImGui::GetIO().KeyCtrl) {
             mactions.open_folder_clicked = true;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Q, false) && ImGui::GetIO().KeyCtrl) {
@@ -733,7 +801,7 @@ int App::run() {
 
         if (mactions.open_folder_clicked) {
             // Native folder picker (blocking modal — UI freezes while open).
-            auto picked = platform::file_dialog::pick_folder(folder_.generic_string());
+            auto picked = platform::file_dialog::pick_folder(folder_.generic_u8string());
             if (picked) {
                 std::error_code ec;
                 auto canonical = std::filesystem::canonical(*picked, ec);
@@ -752,7 +820,7 @@ int App::run() {
                 const auto path = prefs_.recent_folders[idx];
                 std::error_code ec;
                 if (!std::filesystem::exists(path, ec)) {
-                    folder_error_ = "error: folder not found: " + path.generic_string();
+                    folder_error_ = "error: folder not found: " + path.generic_u8string();
                     prefs_.recent_folders.erase(prefs_.recent_folders.begin() + idx);
                     model::save_prefs(prefs_);
                 } else {
@@ -760,7 +828,7 @@ int App::run() {
                     if (!ec) {
                         open_folder(canonical);
                     } else {
-                        folder_error_ = "error: folder not found: " + path.generic_string();
+                        folder_error_ = "error: folder not found: " + path.generic_u8string();
                         prefs_.recent_folders.erase(prefs_.recent_folders.begin() + idx);
                         model::save_prefs(prefs_);
                     }
@@ -842,6 +910,8 @@ int App::run() {
                         tactions.prev_change = true; break;
                     case ui::PaletteCommand::Refresh:
                         tactions.refresh = true; break;
+                    case ui::PaletteCommand::GitHistory:
+                        tactions.open_history = true; break;
                     case ui::PaletteCommand::ClearCues:
                         tactions.clear_cues = true; break;
                     case ui::PaletteCommand::CopyPrompt:
@@ -865,10 +935,12 @@ int App::run() {
             if (tactions.refresh) {
                 if (!not_git_repo_) refresh_git_status();
             }
+            if (!not_git_repo_) render_review_source(commit_);
+            // The modal must open and render from the same ImGui ID stack.
+            if (tactions.open_history) open_history();
+            render_history();
             if (tactions.copy_prompt) {
-                std::string prompt = model::build_prompt(*cues_);
-                prompt_panel_.set_text(prompt);
-                prompt_open_ = true;
+                show_prompt();
             }
             if (tactions.clear_cues) {
                 ImGui::OpenPopup("Clear Cues?");
@@ -911,7 +983,7 @@ int App::run() {
             if (tactions.ignore_eol_toggled) {
                 diff_viewer_.set_ignore_eol(!diff_viewer_.ignore_eol());
             }
-            if (tactions.jump_to_cue_index >= 0) {
+            if (tactions.jump_to_cue_index >= 0 && tactions.jump_to_cue_index < cues_->count()) {
                 const auto& c = cues_->cues()[tactions.jump_to_cue_index];
                 open_file(c.file);
                 diff_viewer_.scroll_to_line(c.line);
@@ -929,7 +1001,7 @@ int App::run() {
         // --- Ctrl+< / Ctrl+> for Prev/Next change ---
         // On most layouts `<` is Shift+, and `>` is Shift+., so the user
         // holds Ctrl+Shift while pressing Comma/Period.
-        {
+        if (!history_open_) {
             ImGuiIO& io = ImGui::GetIO();
             if (io.KeyCtrl && io.KeyShift) {
                 if (ImGui::IsKeyPressed(ImGuiKey_Comma, false)) {
@@ -951,14 +1023,21 @@ int App::run() {
         // Build set of cued file paths for the yellow-dot badge (shared by Files).
         std::set<std::string> cued_files;
         for (const auto& c : cues_->cues()) {
-            cued_files.insert(c.file.generic_string());
+            cued_files.insert(c.file.generic_u8string());
         }
 
         // --- Files (dockable file browser) ---
         if (ImGui::Begin("Files", nullptr, ImGuiWindowFlags_NoCollapse)) {
-            if (file_tree_) {
+            if (review_load_failed_) {
+                ImGui::TextWrapped("Git could not load the selected commit's changes.");
+            } else if (not_git_repo_) {
+                ImGui::TextDisabled("Open a Git working tree to review.");
+            } else if (file_tree_ && file_tree_->children.empty()) {
+                ImGui::TextDisabled(commit_ ? "No changes in this commit for this folder."
+                                            : "No local uncommitted changes.");
+            } else if (file_tree_) {
                 auto factions = ui::render_file_browser(*file_tree_, show_all_, cued_files,
-                                                          current_open_path_.generic_string());
+                                                          current_open_path_.generic_u8string());
                 if (factions.open_file) {
                     open_file(*factions.open_file);
                 }
@@ -976,7 +1055,7 @@ int App::run() {
         // across file changes. Falls back to "Diff" when no file is open. ---
         std::string diff_title = current_open_path_.empty()
             ? std::string("Diff###Diff")
-            : (current_open_path_.generic_string() + "###Diff");
+            : (current_open_path_.generic_u8string() + "###Diff");
         if (ImGui::Begin(diff_title.c_str(), nullptr, ImGuiWindowFlags_NoCollapse)) {
             auto dactions = diff_viewer_.render(*cues_);
             if (dactions.add_cue_requested && !dactions.add_cue_text.empty()) {
@@ -1062,12 +1141,11 @@ int App::run() {
 
                 for (int i = 0; i < cues_->count(); ++i) {
                     const auto& c = cues_->cues()[i];
-                    char entry[512];
-                    std::snprintf(entry, sizeof(entry), "%s:%d - %s",
-                                  c.file.generic_string().c_str(), c.line, c.text.c_str());
+                    const std::string entry = c.file.generic_u8string() + ":" +
+                                              std::to_string(c.line) + " - " + c.text;
                     ImGui::PushID(i);
                     bool is_selected = (i == cue_list_selected_);
-                    if (ImGui::Selectable(entry, is_selected)) {
+                    if (ImGui::Selectable(entry.c_str(), is_selected)) {
                         cue_list_selected_ = i;
                         open_file(c.file);
                         diff_viewer_.scroll_to_line(c.line);

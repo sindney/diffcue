@@ -17,6 +17,7 @@ enum class PaletteCommand {
     OpenFolder,
     OpenRecent,      // payload = index into prefs.recent_folders
     Refresh,
+    GitHistory,
     ClearCues,
     CopyPrompt,
     JumpToCue,       // payload = index into cues.cues()
