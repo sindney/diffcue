@@ -7,9 +7,10 @@ Compose a structured follow-up prompt from all cues (`path:line - comment`), sho
 ### Requirement: Generate prompt from cues
 
 The system SHALL provide a "Copy Prompt" button in the toolbar. When clicked, the system
-SHALL build a text prompt by concatenating every cue (grouped by file, sorted by line
-ascending) into lines of the form `<relpath>:<line> - <cue text>`. The prompt SHALL begin
-with the header line `# diffcue review cues` followed by a blank line.
+SHALL build a text prompt using the cues for the active review source only, grouped by
+file and sorted by line ascending. The first line SHALL be `Review source: Local
+uncommitted changes` for a working-tree review or `Review source: Git history commit
+<full hash>` for a commit review. Subsequent lines SHALL use `- <relpath>:<line> - <cue text>`.
 
 #### Scenario: Three cues across two files
 
@@ -17,8 +18,7 @@ with the header line `# diffcue review cues` followed by a blank line.
   clicks "Copy Prompt"
 - **THEN** the generated prompt is:
   ```
-  # diffcue review cues
-
+  Review source: Local uncommitted changes
   - a.cpp:7 - fix B
   - a.cpp:42 - fix A
   - b.h:3 - fix C
@@ -27,8 +27,7 @@ with the header line `# diffcue review cues` followed by a blank line.
 #### Scenario: No cues
 
 - **WHEN** the user clicks "Copy Prompt" with zero cues
-- **THEN** the prompt pane shows an empty-state message "No cues yet — click a line in
-  the diff to add one." and the clipboard is not modified
+- **THEN** the generated prompt contains just the active review source line
 
 ### Requirement: Prompt shown in editable text pane
 
@@ -74,12 +73,13 @@ succeeded on platforms where clipboard feedback is unreliable.
 
 ### Requirement: Prompt format stability
 
-The prompt format (`- <path>:<line> - <text>` lines, one per cue) SHALL be stable across versions so downstream coding CLIs can rely on it. Any future format change MUST be gated behind a `--prompt-format` CLI flag and MUST default to the v1 format.
+The review source line SHALL be separate from the cue entries. Each cue entry SHALL
+retain the `- <path>:<line> - <text>` format.
 
-#### Scenario: Default format is v1
+#### Scenario: Review a historical commit
 
-- **WHEN** the user runs `diffcue` with no `--prompt-format` flag and clicks "Copy Prompt"
-- **THEN** the prompt uses the `- <path>:<line> - <text>` line format, one cue per line
+- **WHEN** the user selects a commit in Git History and clicks "Copy Prompt"
+- **THEN** the first line identifies the full commit hash and only that commit's cues follow
 
 ### Requirement: Copy Prompt keyboard shortcut
 

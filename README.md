@@ -28,9 +28,15 @@ diffcue --version
 - `Ctrl+O` opens a native folder picker. `Ctrl+Q` quits. `Ctrl+F` toggles find.
 - `Ctrl+P` opens the command palette. Hold Up or Down to move through results;
   the list scrolls to keep the selected command visible.
+- **Git History** lets you switch between local uncommitted changes and commits
+  reachable from `HEAD`. Select a commit to review it against its first parent
+  (or an empty tree for the initial commit). Use **Load older commits** to page
+  back. This does not check out a commit or change the working tree.
 
-`git` must be on `PATH` at runtime. diffcue invokes `git status` and
-`git show` as subprocesses — no libgit2.
+`git` must be on `PATH` at runtime. diffcue uses the Git CLI to read status,
+commit history and file contents; no libgit2 is required. Chinese text uses
+installed CJK font fallbacks (e.g. Microsoft YaHei on Windows or Noto Sans CJK
+on Linux).
 
 ## Build
 
@@ -107,7 +113,8 @@ after pulling.
 ## `.diffcue/` sidecar files
 
 diffcue creates a `.diffcue/` folder inside the reviewed working tree to
-persist review state across sessions. These files are gitignored.
+persist review state across sessions. diffcue excludes its own sidecars from
+the local changes view.
 
 ### `cues.json`
 
@@ -154,9 +161,14 @@ persist review state across sessions. These files are gitignored.
 The "Copy Prompt" button builds:
 
 ```
+Review source: Local uncommitted changes
 - path/to/file.cpp:42 - this is wrong, rename to foo
 - path/to/other.h:7 - missing include guard
 ```
+
+The first line identifies the review source. In Git History mode it reads
+`Review source: Git history commit <full hash>`. Cues are stored separately
+for each commit in `.diffcue/history/` so they never mix with local cues.
 
 Cues are grouped by file and sorted by line ascending. Stale cues (whose
 target line disappeared after an external edit) are marked `[stale: line no

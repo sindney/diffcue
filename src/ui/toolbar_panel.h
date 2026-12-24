@@ -18,6 +18,7 @@ struct ToolbarActions {
     bool diff_mode_toggled = false;
     bool ignore_eol_toggled = false;
     bool refresh = false;
+    bool open_history = false;
     int jump_to_cue_index = -1;
     bool open_cue_list = false;  // Cues button clicked — open the cue list dialog
 };

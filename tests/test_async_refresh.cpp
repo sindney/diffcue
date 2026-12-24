@@ -13,11 +13,13 @@
 #include "app/app.h"
 #include "git/git_adapter.h"
 #include "model/cue_store.h"
+#include "model/prompt_builder.h"
 #include "platform/subprocess.h"
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <thread>
 
 namespace {
@@ -96,48 +98,43 @@ TEST_CASE("async_refresh: worker completes initial refresh on construction",
     remove_all_force(repo);
 }
 
-TEST_CASE("async_refresh: single in-flight invariant — overlapping requests don't spawn second worker",
+TEST_CASE("async_refresh: single in-flight invariant: overlapping requests don't spawn second worker",
           "[async_refresh]") {
     auto repo = make_temp_repo("diffcue_async_single");
     diffcue::App app(repo);
     REQUIRE(wait_for_refresh_count(app, 1));
     pump(app);
 
-    // Fire 5 rapid refresh requests. The worker is idle (just finished), so
-    // the first request starts a refresh; the remaining 4 should coalesce
-    // into at most one follow-up (single-slot pending). Total = 1 (initial)
-    // + 1 (follow-up) = 2.
-    for (int i = 0; i < 5; ++i) {
-        app.test_request_refresh();
-    }
-    // Wait for the follow-up (count = 2).
+    // Depending on scheduling, all five requests coalesce before the worker
+    // starts, or the running refresh gets one pending follow-up.
+    for (int i = 0; i < 5; ++i) app.test_request_refresh();
     REQUIRE(wait_for_refresh_count(app, 2));
     pump(app);
-    // Confirm no further refreshes run — coalesced into one follow-up.
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    REQUIRE(app.test_refresh_count() == 2);
+    if (app.is_refreshing()) {
+        REQUIRE(wait_for_refresh_count(app, 3));
+        pump(app);
+    }
+    REQUIRE(app.test_refresh_count() <= 3);
+    REQUIRE_FALSE(app.is_refreshing());
     diffcue::git::clear_blob_cache();
     remove_all_force(repo);
 }
 
-TEST_CASE("async_refresh: coalescing — rapid requests produce at most one follow-up",
+TEST_CASE("async_refresh: coalescing: rapid requests produce at most one follow-up",
           "[async_refresh]") {
     auto repo = make_temp_repo("diffcue_async_coalesce");
     diffcue::App app(repo);
     REQUIRE(wait_for_refresh_count(app, 1));
+    // While the initial result is waiting, every request must coalesce into
+    // exactly one pending refresh; the worker can't take it until we pump.
+    REQUIRE(app.test_result_pending());
+    for (int i = 0; i < 10; ++i) app.test_request_refresh();
+    REQUIRE(app.test_refresh_count() == 1);
     pump(app);
-    const int initial_count = app.test_refresh_count();
-
-    // Fire 10 rapid refreshes. Coalescing means at most 1 follow-up runs.
-    for (int i = 0; i < 10; ++i) {
-        app.test_request_refresh();
-    }
-    // Wait for the follow-up to complete.
-    REQUIRE(wait_for_refresh_count(app, initial_count + 1));
+    REQUIRE(wait_for_refresh_count(app, 2));
     pump(app);
-    // Confirm no further refreshes run (coalesced into one).
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    REQUIRE(app.test_refresh_count() == initial_count + 1);
+    REQUIRE(app.test_refresh_count() == 2);
+    REQUIRE_FALSE(app.is_refreshing());
     diffcue::git::clear_blob_cache();
     remove_all_force(repo);
 }
@@ -186,7 +183,7 @@ TEST_CASE("async_refresh: folder-switch guard discards stale result",
     remove_all_force(repo_b);
 }
 
-TEST_CASE("async_refresh: atomic apply — entries, file_tree, hunks update together",
+TEST_CASE("async_refresh: atomic apply: entries, file_tree, hunks update together",
           "[async_refresh]") {
     auto repo = make_temp_repo("diffcue_async_atomic");
     // keep.cpp is already Modified (committed + modified) — it counts as a
@@ -261,5 +258,39 @@ TEST_CASE("hunks: binary-extension files excluded from next/prev navigation",
     REQUIRE(has_keep);
 
     diffcue::git::clear_blob_cache();
+    remove_all_force(repo);
+}
+
+TEST_CASE("async_refresh: switching review sources discards the previous result", "[async_refresh][history]") {
+    auto repo = make_temp_repo("diffcue_async_history");
+    auto commits = diffcue::git::list_history(repo, "HEAD", 0, 1);
+    REQUIRE(commits.size() == 1);
+    {
+        diffcue::App app(repo);
+        REQUIRE(wait_for_refresh_count(app, 1));  // local result is waiting to be applied
+        app.test_switch_review(commits[0]);
+        pump(app);  // same folder, different source: must discard the pending local result
+        CHECK(app.test_entries().empty());
+        REQUIRE(wait_for_refresh_count(app, 2));
+        pump(app);
+        REQUIRE(app.test_entries().size() == 1);
+        CHECK(app.test_entries().front().status == diffcue::git::FileStatus::Added);
+        auto diff = app.test_build_file_diff("keep.cpp");
+        CHECK(diff.old_text.empty());
+        CHECK(diff.new_text == "int a = 0;\n");
+        CHECK(diffcue::model::build_prompt(*app.test_cues()) ==
+              "Review source: Git history commit " + commits[0].id + "\n");
+
+        app.test_switch_review(std::nullopt);
+        REQUIRE(wait_for_refresh_count(app, 3));
+        pump(app);
+        REQUIRE(app.test_entries().size() == 1);
+        CHECK(app.test_entries().front().status == diffcue::git::FileStatus::Modified);
+        diff = app.test_build_file_diff("keep.cpp");
+        CHECK(diff.old_text == "int a = 0;\n");
+        CHECK(diff.new_text == "int a = 1;\n");
+        CHECK(diffcue::model::build_prompt(*app.test_cues()) ==
+              "Review source: Local uncommitted changes\n");
+    }
     remove_all_force(repo);
 }

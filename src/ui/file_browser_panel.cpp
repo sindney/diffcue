@@ -70,7 +70,7 @@ std::set<std::string> expand_to_target(const model::FileTreeNode& root,
             }
         }
         if (!next) return result;  // path not found in tree — give up silently
-        result.insert(next->relpath.generic_string());
+        result.insert(next->relpath.generic_u8string());
         cur = next;
     }
     return result;
@@ -90,7 +90,7 @@ void render_node(const model::FileTreeNode& node, FileBrowserActions& actions,
     if (!show_all && node.is_dir && node.changed_file_count == 0) return;
     if (!show_all && !node.is_dir && node.status == diffcue::git::FileStatus::Clean) return;
 
-    ImGui::PushID(node.relpath.generic_string().c_str());
+    ImGui::PushID(node.relpath.generic_u8string().c_str());
     ImGui::Indent(static_cast<float>(depth * 8));
     // Row's visual left edge in screen coords (before the cue dot) —
     // anchors the horizontal scroll-reveal in the file branch below.
@@ -99,9 +99,9 @@ void render_node(const model::FileTreeNode& node, FileBrowserActions& actions,
     // Yellow dot for files/folders that have cues.
     bool has_cue = false;
     if (!node.is_dir) {
-        has_cue = cued_files.count(node.relpath.generic_string()) > 0;
+        has_cue = cued_files.count(node.relpath.generic_u8string()) > 0;
     } else {
-        std::string prefix = node.relpath.generic_string() + "/";
+        std::string prefix = node.relpath.generic_u8string() + "/";
         for (const auto& cf : cued_files) {
             if (cf.rfind(prefix, 0) == 0) { has_cue = true; break; }
         }
@@ -115,7 +115,7 @@ void render_node(const model::FileTreeNode& node, FileBrowserActions& actions,
 
     if (!node.is_dir) {
         // File: render status code + name as a single selectable row.
-        bool is_current = (node.relpath.generic_string() == current_file);
+        bool is_current = (node.relpath.generic_u8string() == current_file);
         std::string label = std::string(status_code(node.status)) + "  " + node.name;
         if (is_current) {
             ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.3f, 0.5f, 0.8f, 0.6f));
@@ -159,7 +159,7 @@ void render_node(const model::FileTreeNode& node, FileBrowserActions& actions,
         ImGui::PopStyleColor();
         ImGui::SameLine();
 
-        bool should_expand = dirs_to_expand.count(node.relpath.generic_string()) > 0;
+        bool should_expand = dirs_to_expand.count(node.relpath.generic_u8string()) > 0;
         if (should_expand) {
             ImGui::SetNextItemOpen(true);
         }

@@ -6,6 +6,9 @@
 #include "git/git_adapter.h"
 #include "platform/subprocess.h"
 
+#include "temp_dir.h"
+
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -26,7 +29,7 @@ void remove_all_force(const std::filesystem::path& p) {
 }
 
 void run_git(const std::filesystem::path& repo, const std::vector<std::string>& args) {
-    std::vector<std::string> full = {"-C", repo.generic_string()};
+    std::vector<std::string> full = {"-C", repo.generic_u8string()};
     full.insert(full.end(), args.begin(), args.end());
     diffcue::platform::subprocess::run_capture("git", full);
 }
@@ -120,4 +123,77 @@ TEST_CASE("git_adapter: list_changes on a temp repo fixture", "[git_adapter][int
 
     diffcue::git::clear_blob_cache();
     remove_all_force(repo);
+}
+
+TEST_CASE("git_adapter: history pages and immutable commit diffs", "[git_adapter][integration]") {
+    using namespace diffcue::git;
+    namespace fs = std::filesystem;
+    TestTempDir fixture(u8"diffcue 历史 fixture");
+    const auto& repo = fixture.path;
+    fs::create_directory(repo / "nested");
+    run_git(repo, {"init", "-q"});
+    run_git(repo, {"config", "user.email", "test@diffcue.test"});
+    run_git(repo, {"config", "user.name", u8"审阅者"});
+    run_git(repo, {"config", "commit.gpgSign", "false"});
+    run_git(repo, {"config", "core.autocrlf", "false"});
+    REQUIRE(list_history(repo, "HEAD", 0, 10).empty());
+
+    auto old_name = fs::u8path(u8"nested/旧 名.txt");
+    auto new_name = fs::u8path(u8"nested/新 名.txt");
+    const std::string content = u8"中文字符，测试𠮷。\n";
+    write_file(repo / old_name, content);
+    write_file(repo / "deleted.txt", "delete me\n");
+    write_file(repo / "modified.txt", "before\n");
+    run_git(repo, {"add", "."});
+    run_git(repo, {"commit", "-qm", u8"初始提交"});
+    auto initial = list_history(repo, "HEAD", 0, 10);
+    REQUIRE(initial.size() == 1);
+    CHECK(initial[0].first_parent.empty());
+    CHECK(initial[0].subject == u8"初始提交");
+    CHECK(initial[0].author == u8"审阅者");
+    auto root_changes = list_commit_changes(repo, initial[0]);
+    REQUIRE(root_changes);
+    REQUIRE(root_changes->size() == 3);
+    for (const auto& e : *root_changes) CHECK(e.status == FileStatus::Added);
+
+    fs::rename(repo / old_name, repo / new_name);
+    fs::remove(repo / "deleted.txt");
+    write_file(repo / "added.txt", "added\n");
+    write_file(repo / "modified.txt", "committed\n");
+    run_git(repo, {"add", "-A"});
+    run_git(repo, {"commit", "-qm", u8"更新文件"});
+    auto head = list_history(repo, "HEAD", 0, 1);
+    REQUIRE(head.size() == 1);
+    CHECK(head[0].first_parent == initial[0].id);
+    auto older = list_history(repo, head[0].id, 1, 1);
+    REQUIRE(older.size() == 1);
+    CHECK(older[0].id == initial[0].id);
+
+    // Neither staged nor unstaged work may leak into a commit review.
+    write_file(repo / "modified.txt", "staged\n");
+    run_git(repo, {"add", "modified.txt"});
+    write_file(repo / "modified.txt", "working tree\n");
+    auto changes = list_commit_changes(repo, head[0]);
+    REQUIRE(changes);
+    REQUIRE(changes->size() == 4);
+    auto has = [&](const fs::path& path, FileStatus status) {
+        return std::any_of(changes->begin(), changes->end(), [&](const GitEntry& e) {
+            return e.relpath == path && e.status == status;
+        });
+    };
+    CHECK(has("added.txt", FileStatus::Added));
+    CHECK(has("deleted.txt", FileStatus::Deleted));
+    CHECK(has("modified.txt", FileStatus::Modified));
+    CHECK(has(new_name, FileStatus::Renamed));
+    for (const auto& e : *changes) if (e.relpath == new_name) CHECK(e.renamed_from == old_name);
+    CHECK(read_commit_blob(repo, initial[0].id, old_name) == content);
+    CHECK(read_commit_blob(repo, head[0].id, new_name) == content);
+    CHECK(read_commit_blob(repo, head[0].id, "modified.txt") == "committed\n");
+    CHECK(read_commit_blob(repo, head[0].id, "deleted.txt").empty());
+    CHECK(read_blob_new(repo, "modified.txt") == "working tree\n");
+    auto nested = list_commit_changes(repo / "nested", head[0]);
+    REQUIRE(nested);
+    REQUIRE(nested->size() == 1);
+    CHECK(nested->front().relpath == new_name.filename());
+    CHECK(read_commit_blob(repo / "nested", head[0].id, new_name.filename()) == content);
 }

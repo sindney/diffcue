@@ -4,7 +4,7 @@
 
 using namespace diffcue::model;
 
-TEST_CASE("detect_meta: empty → UTF-8, None", "[file_meta]") {
+TEST_CASE("detect_meta: empty is UTF-8, None", "[file_meta]") {
     auto m = detect_meta("");
     REQUIRE(m.encoding == Encoding::Utf8);
     REQUIRE(m.eol == Eol::None);
@@ -61,7 +61,7 @@ TEST_CASE("detect_meta: binary (NUL byte)", "[file_meta]") {
     REQUIRE(m.encoding == Encoding::Binary);
 }
 
-TEST_CASE("detect_meta: invalid UTF-8 → latin1", "[file_meta]") {
+TEST_CASE("detect_meta: invalid UTF-8 falls back to latin1", "[file_meta]") {
     // 0xFF is not valid UTF-8 (would start a 2-byte seq but 0xFF is invalid).
     std::string s = "caf\xe9\n";  // 'café' in latin1
     auto m = detect_meta(s);

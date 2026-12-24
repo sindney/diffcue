@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,7 @@ namespace diffcue::platform::subprocess {
 // with the current working directory of the diffcue process.
 //
 // `cmd` is the executable name (looked up on PATH) or an absolute path.
-// `args` does NOT include argv[0].
+// `args` does NOT include argv[0]. Command and arguments are UTF-8.
 //
 // If `cancel` is non-null and `cancel->load()` becomes true while the
 // subprocess is running, the child process is killed and the function
@@ -22,6 +23,12 @@ namespace diffcue::platform::subprocess {
 // on folder switch and program shutdown.
 std::string run_capture(const std::string& cmd, const std::vector<std::string>& args,
                         const std::atomic<bool>* cancel = nullptr);
+
+// Like run_capture, but distinguishes successful empty stdout from failure
+// and does not include stderr in the returned bytes.
+std::optional<std::string> capture_stdout(const std::string& cmd,
+                                          const std::vector<std::string>& args,
+                                          const std::atomic<bool>* cancel = nullptr);
 
 // Convenience: run `cmd args...` and return true if exit code == 0.
 // Used by the startup git probe (task 5.5).

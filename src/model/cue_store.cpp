@@ -103,9 +103,10 @@ bool parse_number(std::string_view s, size_t& i, int64_t& out) {
 
 }  // namespace
 
-CueStore::CueStore(std::filesystem::path folder)
-    : folder_(std::move(folder)),
-      sidecar_path_(folder_ / ".diffcue" / "cues.json") {
+CueStore::CueStore(std::filesystem::path folder, std::string commit_id)
+    : folder_(std::move(folder)), commit_id_(std::move(commit_id)),
+      sidecar_path_(commit_id_.empty() ? folder_ / ".diffcue" / "cues.json"
+                                      : folder_ / ".diffcue" / "history" / (commit_id_ + ".json")) {
     load();
 }
 
@@ -184,7 +185,7 @@ void CueStore::load() {
                     if (ck == "file") {
                         std::string v;
                         if (!parse_string(s, i, v)) { i = s.size(); break; }
-                        c.file = v;
+                        c.file = std::filesystem::u8path(v);
                     } else if (ck == "side") {
                         std::string v;
                         if (!parse_string(s, i, v)) { i = s.size(); break; }
@@ -229,12 +230,12 @@ void CueStore::save() const {
 
     std::ostringstream ss;
     ss << "{\n  \"version\": 1,\n";
-    ss << "  \"folder\": \"" << json_escape(folder_.generic_string()) << "\",\n";
+    ss << "  \"folder\": \"" << json_escape(folder_.generic_u8string()) << "\",\n";
     ss << "  \"cues\": [\n";
     for (size_t k = 0; k < cues_.size(); ++k) {
         const Cue& c = cues_[k];
         ss << "    {"
-           << "\"file\": \"" << json_escape(c.file.generic_string()) << "\", "
+           << "\"file\": \"" << json_escape(c.file.generic_u8string()) << "\", "
            << "\"side\": \"" << side_str(c.side) << "\", "
            << "\"line\": " << c.line << ", "
            << "\"text\": \"" << json_escape(c.text) << "\", "
@@ -246,7 +247,8 @@ void CueStore::save() const {
     ss << "  ]\n}\n";
 
     // Atomic write: temp file + rename.
-    const std::string tmp = sidecar_path_.string() + ".tmp";
+    auto tmp = sidecar_path_;
+    tmp += ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;

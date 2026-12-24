@@ -20,7 +20,7 @@ std::optional<std::filesystem::path> pick_folder(const std::string& default_path
     const nfdu8char_t* dp = default_path.empty() ? nullptr : default_path.c_str();
     nfdresult_t result = NFD_PickFolderU8(&out_path, dp);
     if (result == NFD_OKAY && out_path) {
-        std::filesystem::path p(out_path);
+        auto p = std::filesystem::u8path(out_path);
         NFD_FreePathU8(out_path);
         return p;
     }

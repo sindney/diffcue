@@ -134,8 +134,9 @@ Prefs load_prefs(const std::filesystem::path& dir) {
             p.recent_folders.reserve(raw.size());
             for (const auto& str : raw) {
                 std::error_code ec;
-                if (std::filesystem::exists(str, ec)) {
-                    p.recent_folders.emplace_back(str);
+                auto path = std::filesystem::u8path(str);
+                if (std::filesystem::exists(path, ec)) {
+                    p.recent_folders.push_back(std::move(path));
                 }
             }
         } else {
@@ -171,12 +172,13 @@ void save_prefs(const std::filesystem::path& dir, const Prefs& prefs) {
     ss << "  \"recent_folders\": [";
     for (size_t k = 0; k < prefs.recent_folders.size(); ++k) {
         if (k) ss << ", ";
-        ss << "\"" << json_escape(prefs.recent_folders[k].string()) << "\"";
+        ss << "\"" << json_escape(prefs.recent_folders[k].u8string()) << "\"";
     }
     ss << "]\n";
     ss << "}\n";
 
-    const std::string tmp = path.string() + ".tmp";
+    auto tmp = path;
+    tmp += ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;

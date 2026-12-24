@@ -67,11 +67,11 @@ std::unique_ptr<FileTreeNode> build_file_tree(const std::vector<diffcue::git::Gi
     root->relpath = "";
     root->is_dir = true;
 
-    // Use a map keyed by path segments to build the tree. Each entry's
-    // relpath is split into components; intermediate dirs become dir nodes.
+    // Use path segments to find or create intermediate directory nodes.
+    // Git paths are relative to the open folder.
     for (const auto& e : entries) {
         FileTreeNode* cur = root.get();
-        const std::string p = e.relpath.generic_string();
+        const std::string p = e.relpath.generic_u8string();
         if (p.empty()) continue;
 
         // Split on '/'.
@@ -97,7 +97,7 @@ std::unique_ptr<FileTreeNode> build_file_tree(const std::vector<diffcue::git::Gi
                 auto node = std::make_unique<FileTreeNode>();
                 node->name = seg;
                 node->is_dir = true;
-                node->relpath = std::filesystem::path(cur->relpath) / seg;
+                node->relpath = cur->relpath / std::filesystem::u8path(seg);
                 cur->children.push_back(std::move(node));
                 child = cur->children.back().get();
             }
